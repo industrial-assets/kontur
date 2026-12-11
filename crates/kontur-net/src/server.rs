@@ -111,6 +111,9 @@ struct Net {
     finalizing: bool,
     started: Instant,
     agent_plan: Option<Vec<String>>,
+    /// A plan arrived while a task gate was pending; re-open plan review once
+    /// the gate resolves so the gate is never hidden behind the plan.
+    plan_review_queued: bool,
     /// Count of tasks whose gate has resolved `Satisfied` — drives the
     /// persistent PLAN progress pane. Sequential execution means this maps to
     /// how far the fleet has worked through the approved plan.
@@ -227,6 +230,7 @@ impl SessionServer {
             finalizing: false,
             started: Instant::now(),
             agent_plan: None,
+            plan_review_queued: false,
             tasks_done: 0,
             prompt: cfg.prompt.clone(),
             last_cmd: std::collections::HashMap::new(),
@@ -365,7 +369,11 @@ impl SessionServer {
                 if matches!(state, HoldState::Satisfied) {
                     net.tasks_done += 1;
                 }
+                let queued = net.plan_review_queued;
                 drop(net);
+                if queued {
+                    self.reopen_plan_review().await;
+                }
                 // Still refresh so the fleet card update reaches clients.
                 let _ = gate_id;
                 self.refresh_locked().await;
@@ -404,7 +412,14 @@ impl SessionServer {
                     });
                 }
                 push_log(&mut net, &format!("agent proposed {n} tasks"));
+                // A plan proposed after approval would park the agent with no
+                // plan pane to approve it from. Re-open plan review for fresh
+                // two-seat consent — but never over a pending task gate.
+                let reopen = matches!(net.phase, Phase::Executing);
                 drop(net);
+                if reopen {
+                    self.reopen_plan_review().await;
+                }
                 self.refresh_locked().await;
             }
             HostEvent::PlanSteered { steer } => {
@@ -471,6 +486,27 @@ impl SessionServer {
                 // transitions the phase; nothing extra to do here.
             }
         }
+    }
+
+    /// Re-open plan review for a plan proposed after approval. Defers (queued)
+    /// while any task gate is pending so the gate is never hidden; both ready
+    /// flags are cleared so consent is fresh.
+    async fn reopen_plan_review(&self) {
+        let gate_pending = !self.inner.host.pending_gates().await.is_empty();
+        let mut net = self.inner.net.lock().await;
+        if !matches!(net.phase, Phase::Executing) {
+            net.plan_review_queued = false;
+            return;
+        }
+        if gate_pending {
+            net.plan_review_queued = true;
+            return;
+        }
+        net.plan_review_queued = false;
+        net.phase = Phase::PlanReview;
+        net.seats[0].ready = false;
+        net.seats[1].ready = false;
+        push_log(&mut net, "agent re-proposed a plan · plan review reopened");
     }
 
     pub fn state_rx(&self) -> watch::Receiver<WireState> {
@@ -5958,6 +5994,100 @@ mod tests {
         // The steer was routed to the host: proposed_plan is unchanged (steer does
         // not overwrite the stored plan), but the decision channel is Steered.
         assert!(server.inner.host.proposed_plan().await.is_some());
+    }
+
+    /// A `propose_plan` that arrives after the plan was approved (phase is
+    /// Executing) must not park the agent with nothing for the operators to
+    /// approve: the wire has to return to PlanReview for fresh consent.
+    #[tokio::test]
+    async fn plan_proposed_after_approval_reopens_plan_review() {
+        let op1 = Ed25519Signer::from_seed([1; 32]).operator_id();
+        let op2 = Ed25519Signer::from_seed([2; 32]).operator_id();
+
+        let (server, _ws) = make_server(op1, op2, vec!["config-task".into()]);
+        let mut state_rx = server.state_rx();
+
+        let (client_a, server_a) = tokio::io::duplex(65536);
+        let (client_b, server_b) = tokio::io::duplex(65536);
+        server.attach(server_a).await;
+        server.attach(server_b).await;
+
+        let (ca_read, mut ca_write) = tokio::io::split(client_a);
+        let (cb_read, mut cb_write) = tokio::io::split(client_b);
+        drain_client(BufReader::new(ca_read)).await;
+        drain_client(BufReader::new(cb_read)).await;
+
+        for (seat, operator, w) in [("A", op1, &mut ca_write), ("B", op2, &mut cb_write)] {
+            write_json(
+                w,
+                &ClientMsg::Hello {
+                    seat: seat.into(),
+                    operator,
+                    protocol: crate::protocol::PROTOCOL_VERSION,
+                    client_version: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_state(&mut state_rx, |s| {
+                matches!(s.phase, WirePhase::DispatchReady { .. })
+            }),
+        )
+        .await
+        .expect("DispatchReady");
+
+        write_json(&mut ca_write, &dispatch_approve(1, "fix the thing"))
+            .await
+            .unwrap();
+        write_json(&mut cb_write, &dispatch_approve(2, "fix the thing"))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_state(&mut state_rx, |s| {
+                matches!(s.phase, WirePhase::PlanReview { .. })
+            }),
+        )
+        .await
+        .expect("PlanReview");
+
+        server
+            .inner
+            .host
+            .propose_plan("agent-01", vec!["first".into()])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_for_state(&mut state_rx, |s| {
+            matches!(&s.phase, WirePhase::PlanReview { tasks } if tasks.contains(&"first".to_string()))
+        }))
+        .await
+        .expect("first plan on wire");
+
+        write_json(&mut ca_write, &ClientMsg::Ready).await.unwrap();
+        write_json(&mut cb_write, &ClientMsg::Ready).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_state(&mut state_rx, |s| matches!(s.phase, WirePhase::Executing)),
+        )
+        .await
+        .expect("Executing");
+
+        // The agent proposes again (retry after a tool timeout, or a second
+        // stream's agent). Operators must be given a plan to review.
+        server
+            .inner
+            .host
+            .propose_plan("agent-01", vec!["second".into()])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_for_state(&mut state_rx, |s| {
+            matches!(&s.phase, WirePhase::PlanReview { tasks } if tasks.contains(&"second".to_string()))
+        }))
+        .await
+        .expect("re-proposed plan must reopen PlanReview, not park the agent unseen");
     }
 
     // -----------------------------------------------------------------------
